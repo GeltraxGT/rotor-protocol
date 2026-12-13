@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Rotor Protocol command-line interface.
+
+RESEARCH TOY — DO NOT USE IN PRODUCTION. Every subcommand here drives a
+teaching simulation of per-message key rotation built from Python
+standard-library HMAC-SHA256. It is not audited cryptography and must not
+be used to protect real communication. Use audited protocols (for example
+Signal's Double Ratchet) and reviewed libraries instead.
+
+Subcommands:
+  demo    two-party exchange with per-message keys, then a rekey
+  bench   run bench/bench.py (compromise windows, overhead, timing)
+  sim     one compromise-model query against rotor.analysis
+  attack  replay / tamper / out-of-order demonstrations against the core
+
+Exit codes: 0 success, 2 usage error or missing core, 1 failure.
+If the Slice A core (rotor/) is absent this CLI refuses with exit 2
+rather than simulating results itself. ROTOR_FORCE_NO_CORE=1 simulates
+a missing core so the refusal path can be tested after integration.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+BANNER = (
+    "RESEARCH TOY — DO NOT USE IN PRODUCTION. Rotor Protocol is a teaching "
+    "simulation of per-message key rotation, not audited cryptography."
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class CoreMissing(RuntimeError):
+    """Raised when the Slice A core cannot be imported."""
+
+
+def load_core():
+    """Import the Slice A core or raise CoreMissing (never fabricate)."""
+    if os.environ.get("ROTOR_FORCE_NO_CORE") == "1":
+        raise CoreMissing("core forced absent (ROTOR_FORCE_NO_CORE=1)")
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    try:
+        import rotor
+        from rotor import analysis
+        from rotor.session import RotorSession
+    except Exception as exc:
+        raise CoreMissing(f"rotor core not importable: {exc!r}") from exc
+
+    # Error types live in rotor.session per CONTRACT.md and are re-exported
+    # from rotor/__init__.py; accept either location.
+    def _error(name):
+        for module in (rotor, sys.modules.get("rotor.session")):
+            cls = getattr(module, name, None) if module is not None else None
+            if isinstance(cls, type):
+                return cls
+        return None
+
+    return {
+        "rotor": rotor,
+        "analysis": analysis,
+        "RotorSession": RotorSession,
+        "Envelope": _error("Envelope"),
+        "ReplayError": _error("ReplayError"),
+        "AuthenticationError": _error("AuthenticationError"),
+        "SkipLimitError": _error("SkipLimitError"),
+        "RotorError": _error("RotorError"),
+    }
+
+
+def _header_fields(envelope):
+    header = getattr(envelope, "header", None)
+    epoch = getattr(header, "epoch", "?")
+    index = getattr(header, "index", "?")
+    positions = getattr(header, "positions", "?")
+    return epoch, index, positions
+
+
+def cmd_demo(core) -> int:
+    print(BANNER)
+    RotorSession = core["RotorSession"]
+    # Demo secret only: a real system needs an authenticated key exchange,
+    # which this toy explicitly does not provide (see SPEC.md).
+    alice, bob = RotorSession.pair(secrets.token_bytes(32))
+    print("demo: Alice and Bob share a demo secret (no key exchange in this toy)")
+    messages = [
+        (alice, bob, "Alice -> Bob", b"rotor steps, key changes"),
+        (alice, bob, "Alice -> Bob", b"same sender, fresh message key"),
+        (bob, alice, "Bob -> Alice", b"directional chains are separate"),
+    ]
+    for sender, receiver, label, plaintext in messages:
+        envelope = sender.encrypt(plaintext)
+        epoch, index, positions = _header_fields(envelope)
+        recovered = receiver.decrypt(envelope)
+        status = "OK" if recovered == plaintext else "MISMATCH"
+        print(
+            f"  {label} epoch={epoch} index={index} positions={positions} "
+            f"ciphertext={len(getattr(envelope, 'ciphertext', b''))}B "
+            f"decrypt={status}: {recovered.decode(errors='replace')!r}"
+        )
+        if recovered != plaintext:
+            return 1
+
+    # Rekey: both sides mix in a fresh secret. In a real protocol this
+    # secret would come from a Diffie-Hellman ratchet step; here it is a
+    # demo value, which is exactly why this is a toy.
+    fresh = secrets.token_bytes(32)
+    alice.rekey(fresh)
+    bob.rekey(fresh)
+    envelope = alice.encrypt(b"after rekey: new epoch, index reset")
+    epoch, index, positions = _header_fields(envelope)
+    recovered = bob.decrypt(envelope)
+    print(
+        f"  rekey done; Alice -> Bob epoch={epoch} index={index} "
+        f"positions={positions} decrypt="
+        f"{'OK' if recovered == b'after rekey: new epoch, index reset' else 'MISMATCH'}"
+    )
+    print("demo: past keys are not derivable from current chain state in the")
+    print("      model; future keys are, until a rekey mixes in a fresh secret.")
+    return 0 if recovered == b"after rekey: new epoch, index reset" else 1
+
+
+def cmd_bench(_core, extra_args) -> int:
+    # Delegate to bench/bench.py so there is exactly one bench
+    # implementation and one refusal path. Its exit code is ours.
+    bench_py = REPO_ROOT / "bench" / "bench.py"
+    if not bench_py.is_file():
+        print(BANNER, file=sys.stderr)
+        print(f"rotor bench: {bench_py} not found", file=sys.stderr)
+        return 2
+    completed = subprocess.run(
+        [sys.executable, str(bench_py), *extra_args],
+        env=dict(os.environ),
+    )
+    return completed.returncode
+
+
+def _parse_rekey_interval(text):
+    if text is None:
+        return 100
+    if isinstance(text, int):
+        return text
+    if text.lower() == "never":
+        return None
+    return int(text)  # ValueError -> usage error in caller
+
+
+def cmd_sim(core, args) -> int:
+    print(BANNER)
+    try:
+        interval = _parse_rekey_interval(args.rekey_interval)
+    except ValueError:
+        print(
+            "rotor sim: --rekey-interval must be a positive integer or 'never'",
+            file=sys.stderr,
+        )
+        return 2
+    if args.total <= 0 or not (0 <= args.compromise_at < args.total):
+        print(
+            "rotor sim: need --total > 0 and 0 <= --compromise-at < --total",
+            file=sys.stderr,
+        )
+        return 2
+    if interval is not None and interval <= 0:
+        print("rotor sim: --rekey-interval must be positive or 'never'",
+              file=sys.stderr)
+        return 2
+
+    analysis = core["analysis"]
+    try:
+        result = analysis.simulate_compromise(
+            args.model,
+            total=args.total,
+            compromise_at=args.compromise_at,
+            rekey_interval=interval,
+        )
+    except (TypeError, ValueError):
+        if interval is not None:
+            raise
+        # Core spells 'never' as a huge interval rather than None.
+        result = analysis.simulate_compromise(
+            args.model,
+            total=args.total,
+            compromise_at=args.compromise_at,
+            rekey_interval=args.total + 1,
+        )
+    result = dict(result)
+    print(
+        f"sim: model={result.get('model', args.model)} total={args.total} "
+        f"compromise_at={args.compromise_at} "
+        f"rekey_interval={'never' if interval is None else interval}"
+    )
+    for key in (
+        "exposed_past",
+        "exposed_future",
+        "exposed_total",
+        "exposed_fraction",
+        "recovery_at",
+    ):
+        if key in result:
+            print(f"  {key}: {result[key]}")
+    print("  json: " + json.dumps(result, sort_keys=True))
+    print("  (model output under stated assumptions; see SECURITY_ANALYSIS.md)")
+    return 0
+
+
+def _tampered(core, envelope):
+    """Return a copy of envelope with one ciphertext bit flipped."""
+    ciphertext = bytes(getattr(envelope, "ciphertext"))
+    if not ciphertext:
+        raise RuntimeError("envelope has empty ciphertext; cannot tamper")
+    flipped = bytes([ciphertext[0] ^ 0x01]) + ciphertext[1:]
+    Envelope = core["Envelope"]
+    if Envelope is None:
+        raise RuntimeError("rotor Envelope type not exported")
+    try:
+        return Envelope(
+            header=envelope.header, ciphertext=flipped, tag=envelope.tag
+        )
+    except TypeError:
+        return Envelope(envelope.header, flipped, envelope.tag)
+
+
+def cmd_attack(core) -> int:
+    print(BANNER)
+    RotorSession = core["RotorSession"]
+    ReplayError = core["ReplayError"] or Exception
+    AuthenticationError = core["AuthenticationError"] or Exception
+    failures = 0
+
+    def report(name, ok, detail):
+        nonlocal failures
+        print(f"  attack {name}: {'EXPECTED' if ok else 'UNEXPECTED'} — {detail}")
+        if not ok:
+            failures += 1
+
+    # Replay: the same envelope delivered twice.
+    alice, bob = RotorSession.pair(secrets.token_bytes(32))
+    envelope = alice.encrypt(b"deliver once")
+    first = bob.decrypt(envelope)
+    try:
+        bob.decrypt(envelope)
+        report("replay", False, "second delivery was accepted")
+    except ReplayError as exc:
+        report(
+            "replay",
+            first == b"deliver once",
+            f"first delivery OK, replay rejected ({type(exc).__name__})",
+        )
+    except Exception as exc:  # wrong error type is still a rejection, note it
+        report("replay", False, f"rejected with unexpected {type(exc).__name__}: {exc}")
+
+    # Tamper: flipped ciphertext must fail authentication and must not
+    # consume the message key — the genuine copy still decrypts after.
+    alice, bob = RotorSession.pair(secrets.token_bytes(32))
+    envelope = alice.encrypt(b"genuine message")
+    try:
+        bob.decrypt(_tampered(core, envelope))
+        report("tamper", False, "tampered envelope was accepted")
+    except AuthenticationError as exc:
+        try:
+            recovered = bob.decrypt(envelope)
+            report(
+                "tamper",
+                recovered == b"genuine message",
+                f"tamper rejected ({type(exc).__name__}), genuine copy still decrypts",
+            )
+        except Exception as exc2:
+            report(
+                "tamper",
+                False,
+                f"tamper rejected but genuine copy then failed: {exc2!r}",
+            )
+    except Exception as exc:
+        report("tamper", False, f"rejected with unexpected {type(exc).__name__}: {exc}")
+
+    # Out-of-order within the skip window: deliver 2, 0, 1.
+    alice, bob = RotorSession.pair(secrets.token_bytes(32))
+    envelopes = [alice.encrypt(f"message {i}".encode()) for i in range(3)]
+    try:
+        recovered = [bob.decrypt(envelopes[i]) for i in (2, 0, 1)]
+        ok = recovered == [b"message 2", b"message 0", b"message 1"]
+        report(
+            "out-of-order",
+            ok,
+            "delivery order 2,0,1 all decrypted within the skip window"
+            if ok
+            else f"recovered {recovered!r}",
+        )
+    except Exception as exc:
+        report("out-of-order", False, f"failed: {exc!r}")
+
+    print(
+        "attack: these are model demonstrations against the toy core; they "
+        "prove nothing about any production system."
+    )
+    return 0 if failures == 0 else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rotor",
+        description="Rotor Protocol CLI. " + BANNER,
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("demo", help="two-party exchange + rekey demonstration")
+
+    bench = sub.add_parser("bench", help="run bench/bench.py")
+    bench.add_argument(
+        "bench_args",
+        nargs=argparse.REMAINDER,
+        help="arguments forwarded to bench/bench.py",
+    )
+
+    sim = sub.add_parser("sim", help="one compromise-model query")
+    sim.add_argument(
+        "--model",
+        choices=("static", "session", "rotor"),
+        default="rotor",
+        help="compromise model (default: rotor)",
+    )
+    sim.add_argument("--total", type=int, default=1000)
+    sim.add_argument("--compromise-at", type=int, default=500)
+    sim.add_argument(
+        "--rekey-interval",
+        default="100",
+        help="positive integer or 'never' (default: 100)",
+    )
+
+    sub.add_parser(
+        "attack", help="replay / tamper / out-of-order demonstrations"
+    )
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        print(BANNER, file=sys.stderr)
+        parser.print_usage(sys.stderr)
+        return 2
+
+    try:
+        core = load_core()
+    except CoreMissing as exc:
+        print(BANNER, file=sys.stderr)
+        print(
+            f"rotor {args.command}: refusing to run without the rotor core "
+            f"({exc}). Results are never simulated by the CLI itself.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        if args.command == "demo":
+            return cmd_demo(core)
+        if args.command == "bench":
+            extra = list(args.bench_args)
+            if extra and extra[0] == "--":
+                extra = extra[1:]
+            return cmd_bench(core, extra)
+        if args.command == "sim":
+            return cmd_sim(core, args)
+        if args.command == "attack":
+            return cmd_attack(core)
+    except Exception as exc:  # genuine failure, not usage
+        print(BANNER, file=sys.stderr)
+        print(f"rotor {args.command}: failed: {exc!r}", file=sys.stderr)
+        return 1
+    parser.print_usage(sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
