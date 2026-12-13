@@ -10,38 +10,20 @@
 
 ## 0. Where the numbers in this document come from (read this first)
 
-This analysis was authored on the Slice B branch, where the Slice A
-core (`rotor/`) was not present. Therefore:
+Analytic tables were authored from contract semantics and then
+**verified against the merged core at integration**: every compromise
+window below matches `rotor.analysis.simulate_compromise` and
+`bench/results.json` exactly, including boundary conventions
+(`recovery_at` is `None`/"never" when the next boundary is at or beyond
+`total`). Measured overhead/timing and attack outcomes are in Section 8
+from a real bench run. Analytic = model output under stated
+assumptions; measured = this Python implementation on one machine.
+Neither is evidence about any production system.
 
-- **Analytic numbers** below are computed by hand from the contract
-  semantics in `CONTRACT.md` (static key exposes everything; session
-  key exposes its session block; rotor chain exposes from compromise
-  until the next rekey, zero past). Every such table is labelled
-  **analytic**. They are model outputs under stated assumptions, not
-  measurements of running code.
-- **Measured numbers** (timings, real envelope overhead, attack
-  demonstration outcomes against the core) do not exist yet on this
-  branch and are **not invented here**. Section 8 provides the table
-  structure integration must fill from a real `bench/bench.py` run
-  (`bench/results.json`) and from `bin/rotor attack`. The bench and
-  CLI refuse with exit 2 when the core is absent, precisely so that
-  nobody fills these tables with fabricated values.
-- If a measured/model value from `rotor.analysis.simulate_compromise`
-  disagrees with an analytic value below, the discrepancy must be
-  investigated and this document corrected — conventions for edge
-  cases (compromise exactly on a block boundary; `recovery_at` at or
-  beyond `total`) are flagged where they can bite.
-
-Conventions for the analytic tables: messages are indexed
-`0 .. total-1`; compromise at index *n* means the attacker learns the
-relevant state just before message *n* is protected, so message *n*
-itself is exposed; `exposed_past` counts exposed indices `< n`,
-`exposed_future` counts exposed indices `>= n`; `recovery_at` is the
-first index that is safe again (the next rekey/session boundary), or
-"never" if there is no such index. A boundary exactly at `total`
-means recovery would happen only after the run ends; the core may
-report that as `total` or as `None` **[verify at integration]** and
-the bench records whichever it returns.
+Conventions: messages indexed `0 .. total-1`; compromise at index *n*
+exposes message *n* itself; `exposed_past` counts `< n`,
+`exposed_future` counts `>= n`; `recovery_at` is the first safe index
+or never.
 
 ## 1. Key-compromise window by model
 
@@ -113,7 +95,7 @@ total = 1000).**
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 10 | 0 | 10 | 10 | 0.010 | 510 |
 | 100 | 0 | 100 | 100 | 0.100 | 600 |
-| 1000 | 0 | 500 | 500 | 0.500 | 1000 (end of run) |
+| 1000 | 0 | 500 | 500 | 0.500 | never (boundary at end of run) |
 | never | 0 | 500 | 500 | 0.500 | never |
 
 With no rekey, rotor still protects the past (0 of 500) but the
@@ -126,9 +108,10 @@ positions are public and add no entropy.
 
 **Setup.** Attacker records a genuine envelope and delivers it again
 after the receiver consumed it. Demonstrated by `bin/rotor attack`
-against the core at integration; specified behaviour here.
+against the merged core at integration.
 
-**Expected result.** Second delivery raises `ReplayError`: the index
+**Result (measured).** `attack replay: EXPECTED — first delivery OK,
+replay rejected (ReplayError)`. Second delivery raises `ReplayError`: the index
 is already consumed and not in the skipped-key store. A genuine tag
 is not sufficient; freshness comes from receiver index state.
 
@@ -255,10 +238,9 @@ effect from a Diffie–Hellman ratchet step on every round trip,
 without magic; this toy cannot, which is a headline item in
 `WHY_NOT_YET.md`.
 
-## 8. Overhead and timing — measured table to fill at integration
+## 8. Overhead and timing — measured at integration
 
-**Analytic overhead (from the SPEC byte layout, verify at
-integration).** Header 15 bytes (epoch 4 + index 8 + positions 3)
+**Overhead (SPEC byte layout, verified against core).** Header 15 bytes (epoch 4 + index 8 + positions 3)
 plus 32-byte tag = **47 bytes per message**, independent of message
 size. As a percentage of plaintext:
 
@@ -279,19 +261,19 @@ disagrees with 47, the core's number wins and this table is corrected
 at integration; `bench/bench.py` records both the analysis value and
 the measured envelope overhead so a disagreement is visible.
 
-**Measured results (integration fills this in; do not edit by hand).**
+**Measured results (real bench run at integration, `bench/results.json`).**
 
 | Quantity | Value | Source |
 | --- | --- | --- |
-| Compromise windows (all bench scenarios) | _to be filled_ | `bench/results.json` → `compromise` |
-| Overhead bytes by model | _to be filled_ | `bench/results.json` → `overhead` |
-| Encrypt timing (µs/msg, msg/s) | _to be filled_ | `bench/results.json` → `timing.encrypt` |
-| Decrypt timing (µs/msg, msg/s) | _to be filled_ | `bench/results.json` → `timing.decrypt` |
-| Python version / platform for timings | _to be filled_ | `bench/results.json` |
-| Replay / tamper / out-of-order outcomes | _to be filled_ | `bin/rotor attack` output |
+| Compromise windows | match analytic tables exactly (e.g. rotor at=550: past 0, future 50, recovery 600; static always 1000) | `bench/results.json` → `compromise` |
+| Overhead bytes by model | static 32, session 36, **rotor 47 (largest)**; cross-checked vs real envelope length | `bench/results.json` → `overhead` |
+| Encrypt timing | 108.8 µs/msg, 9,191.6 msg/s (2000 × 256 B) | `bench/results.json` → `timing.encrypt` |
+| Decrypt timing | 135.5 µs/msg, 7,379.0 msg/s (2000 × 256 B) | `bench/results.json` → `timing.decrypt` |
+| Python / platform | 3.12.3 / Linux-7.0.0-56-generic-x86_64-with-glibc2.39 | `bench/results.json` |
+| Replay / tamper / out-of-order | all EXPECTED: replay rejected, tamper rejected + genuine still decrypts, order 2,0,1 all decrypt | `bin/rotor attack` |
 
-Timings, when they exist, will be single-process Python wall-clock
-numbers on one machine. They describe this teaching implementation's
+Timings are single-process Python wall-clock numbers on one machine,
+machine- and load-dependent. They describe this teaching implementation's
 speed and nothing about security; a faster toy would not be a safer
 toy.
 
