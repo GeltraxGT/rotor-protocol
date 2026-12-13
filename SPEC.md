@@ -15,18 +15,10 @@ behaviour of the teaching implementation in this repository
 (`CONTRACT.md` is the binding slice contract; this file is the Slice B
 specification of the same design).
 
-**Authoring note (honesty).** This specification was written on a branch
-where the Slice A core (`rotor/`) was not present. Every statement that
-comes directly from `CONTRACT.md` is stated as fact about the design.
-Exact byte widths and exact HMAC label strings for chain derivation are
-specified below as the *intended* format, but integration must verify
-them against `rotor/session.py` / `rotor/ratchet.py` (`to_bytes()` /
-`from_bytes()` and the derivation labels) and amend this file if the
-core chose different constants, before anyone claims wire compatibility
-with anything. Items needing that check are marked **[verify at
-integration]**. No measured numbers appear in this document; measured
-numbers belong to a real `bench/bench.py` run recorded in
-`bench/results.json` (see `SECURITY_ANALYSIS.md`).
+**Verification note.** Constants in Sections 6 and 8 were verified
+against the merged Slice A core at integration (labels, HKDF info
+strings, byte layout, retention bound, error types). Measured numbers
+live in `bench/results.json` and `SECURITY_ANALYSIS.md`.
 
 ## 1. Terminology
 
@@ -145,32 +137,31 @@ positions(index) = (index mod 26,
   treat a header whose positions do not match its index as malformed /
   unauthenticated input (the tag also covers the header, Section 7, so
   a forged positions field fails authentication regardless).
-  **[verify at integration]** whether the core rejects mismatched
-  positions explicitly or relies on tag failure alone; either fails
-  closed, but the error type differs.
+  The core rejects mismatched positions explicitly with
+  `AuthenticationError` before deriving anything (verified at
+  integration).
 
 ## 6. Chain derivation
 
 Per direction, per epoch:
 
-1. The epoch root key and a direction label derive the initial chain
-   key (HKDF-SHA256 with distinct info strings per direction)
-   **[verify at integration: exact info strings]**.
+1. The root key is `HKDF-SHA256(shared_secret, salt=b"rotor-protocol-v1",
+   info=b"rotor-root", length=32)`. Per epoch and direction the initial
+   chain key is `HKDF-SHA256(root, info=b"rotor-chain\x00" || direction ||
+   b"\x00epoch=<epoch>", length=32)` with direction `b"alice->bob"` or
+   `b"bob->alice"` (verified at integration).
 2. Each step, from chain key `CK`:
-   - `message_key = HMAC-SHA256(CK, <message-key label>)`
-   - `next_chain_key = HMAC-SHA256(CK, <next-chain label>)`
+   - `message_key = HMAC-SHA256(CK, b"rotor-mk\x00" || rotor_label)`
+   - `next_chain_key = HMAC-SHA256(CK, b"rotor-chain\x00" || rotor_label)`
    with **distinct** labels, so the message key and the next chain key
-   are independent outputs. Intended label spellings are
-   `b"rotor-message-key"` and `b"rotor-next-chain"`
-   **[verify at integration]**.
+   are independent outputs (verified at integration).
 3. The old chain key is overwritten in the object with
    `next_chain_key`. Python cannot guarantee the old bytes are erased
    from memory (Section 14); "deleted" in this document means
    "no longer referenced by the chain object", nothing stronger.
-4. Where the rotor label and epoch/index enter derivation (as HMAC
-   input suffix, HKDF info, or only via the header/tag) is an
-   implementation detail that must be documented from the core at
-   integration **[verify at integration]**. The security-relevant
+4. The rotor label for the index enters both HMAC inputs as a suffix
+   (domain separation); epoch and direction enter via the HKDF info
+   string above. The security-relevant
    requirement is only that distinct (epoch, direction, index) steps
    never reuse a message key, which the one-way chain already
    provides; the rotor label is domain separation, not entropy.
@@ -211,8 +202,8 @@ via a reviewed library) inside audited protocols.
 ## 8. Envelope format (byte layout)
 
 Logical format: `Header(epoch, index, positions)` plus `ciphertext`
-plus `tag`. Intended wire layout **[verify at integration against
-`Envelope.to_bytes()`]**:
+plus `tag`. Wire layout as implemented by `Envelope.to_bytes()`
+(verified at integration — note tag precedes ciphertext):
 
 ```
  offset  size  field
@@ -220,8 +211,8 @@ plus `tag`. Intended wire layout **[verify at integration against
  0       4     epoch, unsigned big-endian
  4       8     index, unsigned big-endian
  12      3     rotor positions r0, r1, r2 (one byte each, 0..25)
- 15      n     ciphertext (same length as plaintext)
- 15+n    32    tag, full HMAC-SHA256 output
+ 15      32    tag, full HMAC-SHA256 output
+ 47      n     ciphertext (same length as plaintext)
 ```
 
 - Per-message overhead under this layout is 47 bytes (15 header + 32
@@ -229,14 +220,11 @@ plus `tag`. Intended wire layout **[verify at integration against
   or session-key scheme with a bare tag, and the bench publishes the
   comparison rather than hiding it (`rotor.analysis.overhead_bytes`,
   cross-checked against a real envelope length in `bench/bench.py`).
-  If the core chose different field widths, the overhead number
-  changes and this section plus `SECURITY_ANALYSIS.md` must be updated
-  with the real value at integration — not the other way round.
-- `from_bytes()` must do strict length checks: input shorter than
-  header+tag, or otherwise malformed, is rejected with a clear error,
-  never partially parsed. Trailing-garbage handling (reject vs ignore)
-  must be whatever the core does, documented here after verification;
-  rejecting is the fail-closed choice.
+  Bench cross-checks this against a real envelope length.
+- `from_bytes()` does strict length checks: input shorter than
+  header+tag (47 bytes) or a position byte >= 26 raises `ValueError`,
+  never partially parsed. There is no trailing-garbage concept: every
+  byte after offset 47 is ciphertext by definition.
 - There is no version field, no algorithm negotiation, and no
   associated-data field. A real protocol needs all three; their
   absence is listed in `WHY_NOT_YET.md`, not papered over.
@@ -327,11 +315,13 @@ or the epoch ends.
    does not provide. The CLI demo invents the fresh secret in-process;
    that models the *effect* of a DH step, not its security.
 3. Envelopes from a previous epoch decrypt only if their skipped keys
-   were retained (bounded retention); otherwise they fail closed.
-   Retention is a trade-off: keeping old-epoch skipped keys tolerates
-   late delivery but keeps old secrets alive longer. The bound and
-   eviction behaviour must be read from the core at integration and
-   recorded here **[verify at integration]**.
+   were retained; otherwise they fail closed with `EpochError`.
+   Retention bound (verified at integration): only already-derived
+   skipped keys from the immediately previous epoch, at most
+   `MAX_SKIP = 100`, replaced (not extended) at each rekey, so keys
+   from two epochs ago are dropped. The old receiver chain key is
+   discarded at rekey. Retention is a trade-off: it tolerates late
+   delivery but keeps old secrets alive longer.
 4. Rekey is manual and symmetric: both sides must call it with the
    same fresh secret, out of band. There is no in-band rekey message,
    no negotiation, and no recovery if the two sides disagree — they
@@ -348,7 +338,8 @@ or the epoch ends.
 | `ReplayError` | Index already consumed, or below next index and not in skipped store. | Unchanged; envelope rejected. |
 | `SkipLimitError` | Index more than `MAX_SKIP = 100` ahead of next expected. | Receiver does not advance. |
 | `AuthenticationError` | Tag mismatch: tampered header/ciphertext/tag, or wrong secret/chain. | Message key not consumed; genuine copy still decrypts. |
-| `ValueError` | Unknown compromise model in `rotor.analysis`; malformed serialisation input as specified by the core **[verify at integration]**. | — |
+| `EpochError` (subclass of `AuthenticationError`) | Future-epoch envelope, or previous-epoch envelope with no retained skipped key. | Unchanged; fail closed. |
+| `ValueError` | Unknown compromise model in `rotor.analysis`; malformed serialisation input (short envelope, position >= 26, empty secret). | — |
 
 Rules: fail closed, never release plaintext before tag verification,
 never advance state on unauthenticated input, and never distinguish
@@ -368,8 +359,8 @@ when `rotor/` is absent rather than fabricating output.
   a prerequisite for any second implementation and is listed as
   future work in `WHY_NOT_YET.md`, not claimed here.
 - Byte layout, label strings, and HKDF info strings are the interop
-  surface. Until integration verifies Section 6/8 constants against
-  the core, no interop claim of any kind is made.
+  surface, verified against the core at integration. Still no interop
+  claim: one implementation, no test vectors.
 - No versioning or negotiation exists, so any future format change is
   a breaking change by definition. A real protocol would need a
   version field and a downgrade-resistance story from day one.
