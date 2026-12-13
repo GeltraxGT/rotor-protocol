@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rotor Protocol — per-message key rotation (research toy demo)</title>
+<meta name="description" content="Labelled visual simulation of per-message key rotation, compromise windows and rekey healing. Research toy — not production cryptography.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to the simulation</a>
+
+<div id="loading" class="loading" role="status">
+  <p class="loading-title">Loading simulation…</p>
+  <p class="loading-note">Preparing rotors, key timeline and compromise model. No cryptography runs in this page.</p>
+</div>
+
+<header class="banner" role="banner">
+  <p class="banner-main">⚠ RESEARCH TOY — DO NOT USE IN PRODUCTION</p>
+  <p class="banner-sub">
+    A teaching simulation of per-message key rotation. Not audited, no cryptanalysis.
+    Real systems should use audited protocols (for example Signal’s Double Ratchet)
+    and reviewed libraries.
+  </p>
+</header>
+
+<div class="page">
+  <header class="masthead">
+    <div>
+      <p class="eyebrow">Rotor Protocol · interactive model</p>
+      <h1>Every message gets a fresh key.<br>What does a compromise actually expose?</h1>
+      <p class="lede">
+        Three rotors step like an odometer between messages while a one-way chain
+        derives a new message key each time and deletes the old one. Steal the
+        state at one point and compare three designs — one static key, one key
+        per session, and the rotor ratchet — then watch a rekey heal the future.
+      </p>
+    </div>
+    <aside class="sim-note" aria-label="What this page is and is not">
+      <h2>Visual simulation only</h2>
+      <ul>
+        <li><strong>This JavaScript does not implement real cryptography.</strong>
+          No keys are generated, nothing is encrypted, and no secret ever exists here.</li>
+        <li>It draws the <em>key-scheduling model</em> from <a href="../CONTRACT.md">CONTRACT.md</a>:
+          who can derive which message keys after a state theft.</li>
+        <li>Authoritative numbers come from the Python core and its benchmark,
+          not from this page.</li>
+      </ul>
+    </aside>
+  </header>
+
+  <main id="main">
+    <!-- ================= Controls + counters ================= -->
+    <section class="panel controls-panel" aria-labelledby="controls-h">
+      <div class="panel-head">
+        <h2 id="controls-h">1 · Set up the compromise</h2>
+        <p>Sixty messages, numbered 0–59. Change any control and the timeline,
+          counters and comparison table update in words as well as colour.</p>
+      </div>
+
+      <div class="controls-grid">
+        <fieldset class="control">
+          <legend>Key model</legend>
+          <div class="segmented" role="radiogroup" aria-label="Key model">
+            <label><input type="radio" name="model" value="static">
+              <span>Static key<small>one key for everything</small></span></label>
+            <label><input type="radio" name="model" value="session">
+              <span>Session key<small>one key per block</small></span></label>
+            <label><input type="radio" name="model" value="rotor" checked>
+              <span>Rotor ratchet<small>fresh key per message</small></span></label>
+          </div>
+        </fieldset>
+
+        <div class="control">
+          <label for="compromise-range">Compromise point — state stolen at message
+            <output id="compromise-out" for="compromise-range compromise-number">30</output></label>
+          <div class="range-row">
+            <input id="compromise-range" type="range" min="0" max="59" step="1" value="30"
+                   aria-describedby="compromise-help">
+            <input id="compromise-number" type="number" min="0" max="59" step="1" value="30"
+                   aria-label="Compromise point, message number">
+          </div>
+          <p class="help" id="compromise-help">Or select any cell in the key timeline below.
+            The attacker is assumed to hold the chain state from this message onward,
+            and to have recorded every envelope.</p>
+        </div>
+
+        <div class="control">
+          <label for="rekey-select">Rekey interval</label>
+          <select id="rekey-select" aria-describedby="rekey-help">
+            <option value="10">Every 10 messages</option>
+            <option value="20" selected>Every 20 messages</option>
+            <option value="30">Every 30 messages</option>
+            <option value="0">Never rekey</option>
+          </select>
+          <p class="help" id="rekey-help">A rekey mixes in a fresh secret the attacker does not
+            know (in a real protocol, from an authenticated key exchange this toy does
+            not provide). For the session model, this interval is the session-block length.</p>
+        </div>
+      </div>
+
+      <div class="counters" aria-live="polite">
+        <p class="verdict" id="verdict"></p>
+        <dl class="counter-grid">
+          <div><dt>Exposed past</dt><dd id="c-past">—</dd></div>
+          <div><dt>Exposed from compromise onward</dt><dd id="c-future">—</dd></div>
+          <div><dt>Exposed total</dt><dd id="c-total">—</dd></div>
+          <div><dt>Safe again</dt><dd id="c-recovery">—</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- ================= Rotors ================= -->
+    <section class="panel" aria-labelledby="rotors-h">
+      <div class="panel-head">
+        <h2 id="rotors-h">2 · The rotors step, the chain ratchets</h2>
+        <p>Rotor positions are <strong>public scheduling state</strong> — domain separation,
+          not secrecy. Stealing the positions alone gives an attacker nothing; secrecy
+          in the model comes only from secret chain keys advanced one-way and deleted
+          after use. Rotor 0 steps every message, rotor 1 every 26, rotor 2 every 676,
+          so rotor 2 honestly stays on A across this 60-message window.</p>
+      </div>
+
+      <div class="rotor-stage">
+        <div class="rotors" id="rotors" aria-hidden="true"></div>
+        <div class="rotor-readout">
+          <p class="readout-status" id="readout-status" aria-live="polite"></p>
+          <dl class="readout-grid">
+            <div><dt>Current message</dt><dd id="r-message">—</dd></div>
+            <div><dt>Epoch</dt><dd id="r-epoch">—</dd></div>
+            <div><dt>Rotor positions</dt><dd id="r-positions">—</dd></div>
+            <div><dt>Public domain label</dt><dd id="r-label" class="mono">—</dd></div>
+            <div><dt>Message key</dt><dd id="r-key">—</dd></div>
+            <div><dt>Previous chain key</dt><dd id="r-prev">—</dd></div>
+          </dl>
+          <div class="playback" role="group" aria-label="Message playback controls">
+            <button type="button" id="btn-step">Step 1 message →</button>
+            <button type="button" id="btn-step26">Step 26 (rotor 1 turns) →</button>
+            <button type="button" id="btn-play" aria-pressed="false">▶ Play</button>
+            <button type="button" id="btn-reset-play">Reset to message 0</button>
+          </div>
+          <p class="help" id="motion-note"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= Timeline ================= -->
+    <section class="panel" aria-labelledby="timeline-h">
+      <div class="panel-head">
+        <h2 id="timeline-h">3 · Key timeline — the exposed window</h2>
+        <p>One cell per message, labelled with the key that protects it under the
+          selected model. Select a cell to move the compromise point there.
+          Status is written in each cell, never carried by colour alone.</p>
+      </div>
+
+      <ul class="legend" aria-label="Timeline legend">
+        <li><span class="swatch sw-safe" aria-hidden="true">✓</span> Safe — attacker cannot derive this key</li>
+        <li><span class="swatch sw-exposed" aria-hidden="true">✕</span> Exposed — attacker can derive this key</li>
+        <li><span class="swatch sw-healed" aria-hidden="true">↺</span> Healed — safe again after a rekey</li>
+        <li><span class="swatch sw-compromise" aria-hidden="true">⚠</span> Compromise point — state stolen here</li>
+        <li><span class="swatch sw-rekey" aria-hidden="true">│</span> Rekey boundary — new epoch, fresh secret mixed in</li>
+      </ul>
+
+      <div class="timeline" id="timeline" role="group"
+           aria-label="Key timeline, 60 messages. Activate a cell to set the compromise point."></div>
+
+      <p class="timeline-note" id="timeline-note" aria-live="polite"></p>
+    </section>
+
+    <!-- ================= Comparison ================= -->
+    <section class="panel" aria-labelledby="compare-h">
+      <div class="panel-head">
+        <h2 id="compare-h">4 · Same theft, three designs</h2>
+        <p id="compare-caption"></p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Exposed past</th>
+              <th scope="col">Exposed from compromise onward</th>
+              <th scope="col">Exposed total</th>
+              <th scope="col">Safe again</th>
+              <th scope="col">Reading</th>
+            </tr>
+          </thead>
+          <tbody id="compare-body"></tbody>
+        </table>
+      </div>
+      <p class="help">The rotor ratchet’s honest loss, visible above: within an epoch it does
+        <em>not</em> heal by itself. Every future message until the next rekey is derivable
+        from stolen chain state. Choose “Never rekey” and the rotor future is exposed to
+        the end of the window — only the past stays protected.</p>
+    </section>
+
+    <!-- ================= Receiver ================= -->
+    <section class="panel" aria-labelledby="receiver-h">
+      <div class="panel-head">
+        <h2 id="receiver-h">5 · Receiver: out-of-order, replay, tamper</h2>
+        <p>A separate miniature receiver, expecting message 10 next. It keeps a bounded
+          store of skipped message keys (<span class="mono">MAX_SKIP = 100</span>) so
+          out-of-order delivery works, rejects replays of consumed envelopes, fails
+          closed on gaps beyond the window, and never consumes a key for a tampered
+          envelope. Try the buttons in order — or out of order.</p>
+      </div>
+
+      <div class="receiver-grid">
+        <div>
+          <div class="receiver-buttons" role="group" aria-label="Deliver envelopes to the receiver">
+            <button type="button" data-deliver="12">Deliver 12 first (out of order)</button>
+            <button type="button" data-deliver="10">Deliver 10</button>
+            <button type="button" data-deliver="11">Deliver 11</button>
+            <button type="button" data-deliver="11" data-replay="1">Replay 11 again</button>
+            <button type="button" id="btn-tamper">Deliver a tampered envelope</button>
+            <button type="button" data-deliver="200">Deliver 200 (gap beyond skip window)</button>
+            <button type="button" id="btn-reset-receiver">Reset receiver</button>
+          </div>
+          <dl class="counter-grid receiver-counters">
+            <div><dt>Accepted</dt><dd id="rx-accepted">0 envelopes</dd></div>
+            <div><dt>Rejected</dt><dd id="rx-rejected">0 envelopes</dd></div>
+            <div><dt>Next expected</dt><dd id="rx-next">message 10</dd></div>
+            <div><dt>Skipped keys held</dt><dd id="rx-skipped">none</dd></div>
+          </dl>
+        </div>
+        <div>
+          <h3 class="log-h">Receiver log</h3>
+          <ol class="rx-log" id="rx-log" aria-live="polite" aria-label="Receiver decisions, newest last"></ol>
+          <p class="help" id="rx-empty">Nothing delivered yet. “Deliver 12 first” is the interesting one:
+            the receiver derives and stores the keys for 10 and 11, so they can still arrive late.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= Honest limits ================= -->
+    <section class="panel" aria-labelledby="limits-h">
+      <div class="panel-head">
+        <h2 id="limits-h">6 · What this model does and does not prove</h2>
+      </div>
+      <div class="limits-grid">
+        <article>
+          <h3>Shown, under stated assumptions</h3>
+          <ul>
+            <li>Past message keys are not derivable from stolen chain state —
+              <em>provided</em> they were deleted and HMAC behaves as a one-way PRF.</li>
+            <li>Future keys in the same epoch <em>are</em> derivable until a rekey
+              mixes in a fresh secret. The symmetric ratchet alone does not heal.</li>
+            <li>Replay is rejected; bounded out-of-order delivery works; larger
+              gaps fail closed.</li>
+          </ul>
+        </article>
+        <article>
+          <h3>Not provided by this toy</h3>
+          <ul>
+            <li>No identity authentication and no authenticated key exchange —
+              the initial secret and each rekey secret are simply assumed.</li>
+            <li>No header encryption, no metadata protection, no multi-device sync.</li>
+            <li>No audited AEAD: the Python core’s encrypt-then-MAC construction is
+              a labelled teaching model, and this page implements none of it.</li>
+          </ul>
+        </article>
+        <article>
+          <h3>Costs and caveats</h3>
+          <ul>
+            <li>The rotor header carries epoch, index and positions, so per-message
+              overhead is larger than a static-key design — the benchmark publishes it.</li>
+            <li>Skipped-key storage is state an attacker (or a flood of far-future
+              envelopes) can pressure; the skip bound is the mitigation, not a cure.</li>
+            <li>Python cannot guarantee memory erasure of deleted keys; side channels
+              and a compromised endpoint defeat the model while they last.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p><strong>RESEARCH TOY — DO NOT USE IN PRODUCTION.</strong>
+      Visual simulation only; the JavaScript on this page does not implement real
+      cryptography. Model definition: <a href="../CONTRACT.md">CONTRACT.md</a>.
+      Zero external resources — this page loads only its own stylesheet and script.</p>
+  </footer>
+</div>
+
+<noscript>
+  <div class="noscript">
+    <p><strong>RESEARCH TOY — DO NOT USE IN PRODUCTION.</strong>
+      This labelled visual simulation needs JavaScript to step the rotors and draw the
+      compromise window. The JavaScript implements no real cryptography; see
+      <a href="../CONTRACT.md">CONTRACT.md</a> for the model in words.</p>
+  </div>
+</noscript>
+
+<script src="rotor.js"></script>
+</body>
+</html>
